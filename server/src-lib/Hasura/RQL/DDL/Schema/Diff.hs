@@ -38,7 +38,6 @@ import Hasura.SQL.AnyBackend qualified as AB
 import Hasura.Table.API
 import Hasura.Table.Cache
 import Hasura.Table.Metadata (tmConfiguration)
-import Language.GraphQL.Draft.Syntax qualified as G
 
 data FunctionMeta b = FunctionMeta
   { fmOid :: OID,
@@ -332,7 +331,16 @@ alterTableInMetadata source ti tableDiff = do
       withNewTabName :: TableName b -> m ()
       withNewTabName newTN = do
         -- check for GraphQL schema conflicts on new name
-        liftEither (tableGraphQLName @b newTN) >>= checkConflictingNode sc . G.unName
+        -- (the new name must still be a valid GraphQL name)
+        void $ liftEither (tableGraphQLName @b newTN)
+        -- Compare the select root field the renamed table will really get,
+        -- i.e. with its custom_name and the source's customization applied.
+        -- If that is unchanged by the rename (a custom_name, say), the field
+        -- already in the schema is this table's own and is not a conflict.
+        let config = _tciCustomConfig ti
+            newFieldName = tableSelectRootFieldName sc source newTN config
+        unless (newFieldName == tableSelectRootFieldName sc source tn config)
+          $ checkConflictingNodeMaybe sc newFieldName
         alterColumnsInMetadata source alteredCols tableFields sc tn
         -- update new table in metadata
         renameTableInMetadata @b source newTN tn

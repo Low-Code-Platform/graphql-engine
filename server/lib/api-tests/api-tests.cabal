@@ -244,6 +244,7 @@ library
     Test.Schema.ComputedFields.AggregationSpec
     Test.Schema.ComputedFields.ScalarSpec
     Test.Schema.ComputedFields.TableSpec
+    Test.Schema.ConflictsAcrossSourcesSpec
     Test.Schema.ConflictsSpec
     Test.Schema.CustomFieldNames.MutationSpec
     Test.Schema.CustomFieldNames.QuerySpec
