@@ -22,6 +22,8 @@ module Hasura.Table.API
     runSetTableCustomization,
     buildTableCache,
     checkConflictingNode,
+    checkConflictingNodeMaybe,
+    tableSelectRootFieldName,
     SetApolloFederationConfig (..),
     runSetApolloFederationConfig,
   )
@@ -70,7 +72,12 @@ import Hasura.RQL.Types.SchemaCache
 import Hasura.RQL.Types.SchemaCache.Build
 import Hasura.RQL.Types.SchemaCacheTypes
 import Hasura.RQL.Types.Source
-import Hasura.RQL.Types.SourceCustomization (applyFieldNameCaseIdentifier)
+import Hasura.RQL.Types.SourceCustomization
+  ( MkRootFieldName (..),
+    ResolvedSourceCustomization (..),
+    applyFieldNameCaseIdentifier,
+    mkSelectField,
+  )
 import Hasura.SQL.AnyBackend qualified as AB
 import Hasura.Server.Utils
 import Hasura.Table.Cache
@@ -178,8 +185,12 @@ trackExistingTableOrViewPhase1 source tableName = do
     <<> " already exists"
 
 queryForExistingFieldNames :: SchemaCache -> Vector Text
-queryForExistingFieldNames schemaCache = do
-  let GQLContext queryParser _ _ = scUnauthenticatedGQLContext schemaCache
+queryForExistingFieldNames schemaCache =
+  -- The unauthenticated context is now split per (source, schema); union the
+  -- existing root-field names across every pair (Phase 1).
+  foldMap fieldNamesForContext (HashMap.elems (scUnauthenticatedGQLContext schemaCache))
+  where
+    fieldNamesForContext (GQLContext queryParser _ _) =
       -- {
       --   __schema {
       --     queryType {
@@ -189,51 +200,51 @@ queryForExistingFieldNames schemaCache = do
       --     }
       --   }
       -- }
-      introspectionQuery =
-        [ G.SelectionField
-            $ G.Field
-              Nothing
-              GName.___schema
-              mempty
-              []
-              [ G.SelectionField
-                  $ G.Field
-                    Nothing
-                    GName._queryType
-                    mempty
-                    []
-                    [ G.SelectionField
-                        $ G.Field
-                          Nothing
-                          GName._fields
-                          mempty
-                          []
-                          [ G.SelectionField
-                              $ G.Field
-                                Nothing
-                                GName._name
-                                mempty
-                                []
-                                []
-                          ]
-                    ]
-              ]
-        ]
-  case queryParser introspectionQuery of
-    Left _ -> mempty
-    Right results -> do
-      case InsOrdHashMap.lookup (mkUnNamespacedRootFieldAlias GName.___schema) results of
-        Just (RFRaw (JO.Object schema)) -> do
-          let names = do
-                JO.Object queryType <- JO.lookup "queryType" schema
-                JO.Array fields <- JO.lookup "fields" queryType
-                for fields \case
-                  JO.Object field -> do
-                    JO.String name <- JO.lookup "name" field
-                    pure name
-                  _ -> Nothing
-          fromMaybe mempty $ names
-        _ -> mempty
+      let introspectionQuery =
+            [ G.SelectionField
+                $ G.Field
+                  Nothing
+                  GName.___schema
+                  mempty
+                  []
+                  [ G.SelectionField
+                      $ G.Field
+                        Nothing
+                        GName._queryType
+                        mempty
+                        []
+                        [ G.SelectionField
+                            $ G.Field
+                              Nothing
+                              GName._fields
+                              mempty
+                              []
+                              [ G.SelectionField
+                                  $ G.Field
+                                    Nothing
+                                    GName._name
+                                    mempty
+                                    []
+                                    []
+                              ]
+                        ]
+                  ]
+            ]
+       in case queryParser introspectionQuery of
+            Left _ -> mempty
+            Right results ->
+              case InsOrdHashMap.lookup (mkUnNamespacedRootFieldAlias GName.___schema) results of
+                Just (RFRaw (JO.Object schema)) ->
+                  let names = do
+                        JO.Object queryType <- JO.lookup "queryType" schema
+                        JO.Array fields <- JO.lookup "fields" queryType
+                        for fields \case
+                          JO.Object field -> do
+                            JO.String name <- JO.lookup "name" field
+                            pure name
+                          _ -> Nothing
+                   in fromMaybe mempty names
+                _ -> mempty
 
 -- | Check whether a given name would conflict with the current schema by doing
 -- an internal introspection
@@ -243,29 +254,88 @@ checkConflictingNode ::
   SchemaCache ->
   Text ->
   m ()
-checkConflictingNode sc tnGQL = do
+checkConflictingNode sc = checkConflictingNodeMaybe sc . Just
+
+-- | Like 'checkConflictingNode', but with nothing to compare when given
+-- 'Nothing'. The existing field names are computed either way: evaluating them
+-- forces the schema cache's GraphQL contexts, which callers rely on (see the
+-- note in 'trackExistingTableOrViewPhase2').
+checkConflictingNodeMaybe ::
+  forall m.
+  (MonadError QErr m) =>
+  SchemaCache ->
+  Maybe Text ->
+  m ()
+checkConflictingNodeMaybe sc mName = do
   let fieldNames = queryForExistingFieldNames sc
-  when (tnGQL `elem` fieldNames)
-    $ throw400 RemoteSchemaConflicts
-    $ "node "
-    <> tnGQL
-    <> " already exists in current graphql schema"
+  case mName of
+    Nothing -> fieldNames `seq` pure ()
+    Just tnGQL ->
+      when (tnGQL `elem` fieldNames)
+        $ throw400 RemoteSchemaConflicts
+        $ "node "
+        <> tnGQL
+        <> " already exists in current graphql schema"
 
 findConflictingNodes ::
   SchemaCache ->
-  (a -> Text) ->
+  (a -> Maybe Text) ->
   [a] ->
   [(a, QErr)]
 findConflictingNodes sc extractName items = do
   let fieldNames = queryForExistingFieldNames sc
-  flip foldMap items $ \item ->
-    let name = extractName item
-        err =
-          err400 RemoteSchemaConflicts
-            $ "node "
-            <> name
-            <> " already exists in current graphql schema"
-     in [(item, err) | name `elem` fieldNames]
+  flip foldMap items $ \item -> case extractName item of
+    Nothing -> []
+    Just name ->
+      let err =
+            err400 RemoteSchemaConflicts
+              $ "node "
+              <> name
+              <> " already exists in current graphql schema"
+       in [(item, err) | name `elem` fieldNames]
+
+-- | The name of the select root field that tracking this table will add to
+-- the schema, so that the conflict check compares what will really be built.
+-- Mirrors 'buildTableQueryAndSubscriptionFields' and 'setFieldNameCase':
+-- @custom_root_fields.select@, else @custom_name@, else the table identifier;
+-- then the source's naming convention, then its root-field prefix/suffix.
+--
+-- 'Nothing' when the source nests its root fields under a namespace: they then
+-- live below that namespace field and cannot clash with top-level fields.
+--
+-- Falls back to the plain snake-case name (the previous behaviour) when the
+-- source is not in the schema cache or the table name is not a valid GraphQL
+-- identifier; building the schema reports the latter properly.
+trackedSelectRootFieldName :: forall b. (Backend b) => SchemaCache -> TrackTableV2 b -> Maybe Text
+trackedSelectRootFieldName sc (TrackTableV2 TrackTable {tSource, tName} config) =
+  tableSelectRootFieldName sc tSource tName config
+
+-- | See 'trackedSelectRootFieldName'.
+tableSelectRootFieldName ::
+  forall b.
+  (Backend b) =>
+  SchemaCache ->
+  SourceName ->
+  TableName b ->
+  TableConfig b ->
+  Maybe Text
+tableSelectRootFieldName sc tSource tName TableConfig {_tcCustomName, _tcCustomRootFields} =
+  case HashMap.lookup tSource (scSources sc) >>= unsafeSourceInfo @b of
+    Nothing -> Just fallback
+    Just sourceInfo
+      | isJust (_rscRootNamespace customization) -> Nothing
+      | otherwise ->
+          Just $ case maybe (getTableIdentifier @b tName) (Right . fromCustomName) _tcCustomName of
+            Left _ -> fallback
+            Right tableIdentifier ->
+              let identifier = maybe tableIdentifier fromCustomName (_crfName (_tcrfSelect _tcCustomRootFields))
+               in G.unName
+                    $ runMkRootFieldName (_rscRootFields customization)
+                    $ applyFieldNameCaseIdentifier (_rscNamingConvention customization) (mkSelectField identifier)
+      where
+        customization = _siCustomization sourceInfo
+  where
+    fallback = snakeCaseTableName @b tName
 
 trackExistingTableOrViewPhase2 ::
   forall b m.
@@ -282,7 +352,7 @@ trackExistingTableOrViewPhase2 trackTable@TrackTableV2 {ttv2Table = TrackTable {
   tables, and then clicking "track all" in the console.  Curiously, this high
   memory usage happens even when no substantial GraphQL schema is generated.
   -}
-  checkConflictingNode sc $ snakeCaseTableName @b tName
+  checkConflictingNodeMaybe sc $ trackedSelectRootFieldName @b sc trackTable
   buildSchemaCacheFor
     ( MOSourceObjId tSource
         $ AB.mkAnyBackend
@@ -399,7 +469,7 @@ trackExistingTablesOrViewsPhase2 ::
 trackExistingTablesOrViewsPhase2 tablesToTrack = do
   schemaCache <- askSchemaCache
   -- Find and create warnings for tables with conflicting table names
-  let errorsFromConflictingTables = findConflictingNodes schemaCache (snakeCaseTableName @b . tName . ttv2Table) tablesToTrack
+  let errorsFromConflictingTables = findConflictingNodes schemaCache (trackedSelectRootFieldName @b schemaCache) tablesToTrack
   for_ errorsFromConflictingTables $ \(trackTable, qErr) -> do
     let tableObjId = mkTrackTableV2ObjectId trackTable
     let message = qeError qErr
@@ -809,6 +879,7 @@ buildTableCache = Inc.cache proc (source, sourceConfig, dbTablesMeta, tableBuild
         -<
           TableCoreInfo
             { _tciName = name,
+              _tciOid = _ptmiOid metadataTable,
               _tciFieldInfoMap = columnMap,
               _tciPrimaryKey = primaryKey,
               _tciUniqueConstraints = _ptmiUniqueConstraints metadataTable,
